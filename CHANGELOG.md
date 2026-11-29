@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Honor an explicit `--sign-key` when encrypting with `--new-identity --sign`.
+- Check inputs, credentials, signatures and output paths for conflicts before
+  overwrite prompts, including for batch operations and legacy asymmetric commands.
+- Clarify how signing during encryption and signing an existing container affect
+  signature requirements on decryption.
+
 ## [0.3.7] - 2026-10-16
 
 ### Added

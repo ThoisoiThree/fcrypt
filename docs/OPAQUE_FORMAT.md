@@ -59,7 +59,7 @@ indistinguishable from password containers, and can also be opened with
 digest, and encoding are part of key-file compatibility and must not change in
 place.
 
-For signed PQC containers, the AEAD-protected padding of the matching recipient
+For PQC containers signed during encryption, the AEAD-protected padding of the matching recipient
 slot carries a `fcrypt-sig-v1` marker and the 32-byte signer key ID. This is a
 backward-compatible opaque v1 extension: it does not change slot sizes, nonces,
 AAD, or manifest fields, and older readers ignore the padding. A current reader
@@ -67,7 +67,9 @@ uses the marker to require the matching detached signature and verification key
 before publishing plaintext, so removing `.sig` cannot downgrade a newly
 signed container to unauthenticated decryption. Signed containers created
 before this extension have no authenticated marker and retain their original
-behavior when the sidecar has been removed.
+behavior when the sidecar has been removed. Standalone `sign` writes only a
+detached signature. For a container originally encrypted without this marker,
+`decrypt --verify` is how the recipient enforces signature verification.
 
 Payload chunks use AES-256-GCM.
 

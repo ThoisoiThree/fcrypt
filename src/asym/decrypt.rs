@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::asym::cli::AssymDecryptArgs;
 use crate::asym::{envelope, keys, pqc, sign};
@@ -8,7 +8,42 @@ use crate::error::{AppError, Result};
 use crate::format::opaque;
 use crate::sym::cleanup::TrackedTempFile;
 use crate::sym::crypto::DEFAULT_CHUNK_SIZE;
+use crate::sym::operation_paths::OperationPaths;
 use crate::sym::{input, pathing};
+
+/// Include the exact candidate files that auto-discovery will read.
+pub fn plan_paths(
+    paths: &mut OperationPaths,
+    input: &Path,
+    output: &Path,
+    identity: Option<&Path>,
+    verify: Option<&Path>,
+    keys_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    paths.files(input, output)?;
+    paths.credential(verify, "verification key")?;
+    paths.credential(
+        Some(&envelope::detached_signature_path(input)?),
+        "detached signature",
+    )?;
+    if let Some(identity) = identity {
+        paths.credential(Some(identity), "recipient identity")?;
+        return Ok(Vec::new());
+    }
+    let default_dir;
+    let dir = match keys_dir {
+        Some(dir) => dir,
+        None => {
+            default_dir = pathing::asym_default_keys_dir_for_encrypted_input(input)?;
+            &default_dir
+        }
+    };
+    let candidates = keys::recipient_secret_paths(dir)?;
+    for path in &candidates {
+        paths.credential(Some(path), "recipient identity")?;
+    }
+    Ok(candidates)
+}
 
 pub fn decrypt_file<F>(args: &AssymDecryptArgs, on_progress: F) -> Result<PathBuf>
 where
@@ -38,6 +73,14 @@ where
         .clone()
         .map(Ok)
         .unwrap_or_else(|| pathing::asym_decryption_output_path(&args.input))?;
+    let candidates = plan_paths(
+        &mut OperationPaths::default(),
+        &args.input,
+        &output,
+        args.identity.as_deref(),
+        args.verify.as_deref(),
+        args.keys_dir.as_deref(),
+    )?;
     if output.exists() && !args.force {
         return Err(AppError::OutputExists(output));
     }
@@ -54,7 +97,7 @@ where
         encrypted_len,
     )?;
     input_file.seek(SeekFrom::Start(0))?;
-    let (identities, skipped_identity_files) = resolve_identities(args)?;
+    let (identities, skipped_identity_files) = resolve_identities(args, candidates)?;
     let recipient_key_expired = args.identity.is_some()
         && identities
             .first()
@@ -125,17 +168,13 @@ fn enforce_signature_requirement(
 
 fn resolve_identities(
     args: &AssymDecryptArgs,
+    candidates: Vec<PathBuf>,
 ) -> Result<(Vec<keys::RecipientSecretKeyBundle>, Vec<PathBuf>)> {
     if let Some(identity) = &args.identity {
         return Ok((vec![keys::read_recipient_secret_key(identity)?], Vec::new()));
     }
 
-    let keys_dir = args
-        .keys_dir
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(|| pathing::asym_default_keys_dir_for_encrypted_input(&args.input))?;
-    let loaded = keys::read_recipient_secret_keys_with_diagnostics(&keys_dir)?;
+    let loaded = keys::load_recipient_secrets(candidates)?;
     Ok((loaded.identities, loaded.skipped_paths))
 }
 

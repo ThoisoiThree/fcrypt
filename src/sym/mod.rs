@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod file_ops;
 pub mod input;
 pub mod key_file;
+pub mod operation_paths;
 pub mod overwrite;
 pub mod parallel;
 pub mod password_file;

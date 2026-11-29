@@ -365,7 +365,21 @@ The unified command never creates a recipient key silently. Use
 Back up the generated recipient `.sec` file: without it, encrypted data cannot
 be recovered.
 
-Sign and verify ciphertexts without decrypting:
+To require a signature whenever a new recipient container is decrypted, sign
+during encryption. The recipient slot records the expected signing key.
+Decryption requires its public key and the matching detached signature.
+
+```bash
+fcrypt encrypt report.pdf --recipient ./alice_recipient_default.pub \
+  --sign-key ./alice_signer_mldsa87.sec -o signed-report.bin
+fcrypt decrypt signed-report.bin --identity ./alice_recipient_default.sec \
+  --verify ./alice_signer_mldsa87.pub -o restored-report.pdf
+```
+
+To sign an existing ciphertext, use `sign`. It writes a separate `.sig` file.
+If that container was originally encrypted without signing and the sidecar goes
+missing, ordinary recipient decryption can still succeed. Pass `--verify` to make
+a valid signature a condition of decryption.
 
 ```bash
 fcrypt sign report.pdf.bin --key ./alice_signer_mldsa87.sec
@@ -375,11 +389,7 @@ fcrypt decrypt report.pdf.bin \
   --verify ./alice_signer_mldsa87.pub
 ```
 
-New signed containers carry an authenticated signer requirement inside their
-opaque recipient slot. Decryption therefore fails closed if `.sig` is removed,
-and also requires `--verify <signer.pub>` when the sidecar is present. Always
-pass `--verify` when authenticity of older containers is required; containers
-created before this marker cannot reveal that a sidecar was removed.
+Use `--verify` for older containers as well when sender authenticity is required.
 
 Decryption with `--verify` copies ciphertext to a private temporary file, then
 verifies and decrypts that same snapshot. Concurrent changes to the original
@@ -711,7 +721,10 @@ If the input has neither `.bin` nor `.enc`, decryption appends `.dec`:
 archive.dat -> archive.dat.dec
 ```
 
-Source files are never modified in place.
+Each output needs a path distinct from the operation’s inputs and credential
+files, including passwords, recipient identities and signing keys. This also
+applies to detached signatures and generated key files, even with `--force`.
+In a batch, fcrypt checks these paths before the first overwrite prompt.
 
 ## Release artifacts and package repositories
 

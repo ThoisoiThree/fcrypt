@@ -18,6 +18,7 @@ use fcrypt::error::{AppError, Result};
 use fcrypt::keygen;
 use fcrypt::output::{self, FileReport, OperationReport, OutputOptions};
 use fcrypt::sym::crypto::CryptoConfig;
+use fcrypt::sym::operation_paths::OperationPaths;
 use fcrypt::sym::{file_ops, input, key_file, overwrite, password_file, pathing, progress, prompt};
 
 fn main() {
@@ -151,22 +152,23 @@ fn plan_jobs(
     default_output: fn(&Path) -> Result<PathBuf>,
     force: bool,
     options: OutputOptions,
+    mut register_paths: impl FnMut(&mut OperationPaths, &Path, &Path) -> Result<()>,
 ) -> Result<Vec<FileJob>> {
     if output.is_some() && inputs.len() > 1 {
         return Err(AppError::InvalidArgument(
             "--output can only be used with a single input file".to_string(),
         ));
     }
+    let mut paths = OperationPaths::default();
     let mut outputs = Vec::with_capacity(inputs.len());
     for input in &inputs {
         input::reject_non_regular_file(input)?;
-        outputs.push(match &output {
+        let destination = match &output {
             Some(output) => output.clone(),
             None => default_output(input)?,
-        });
-    }
-    if inputs.len() > 1 {
-        reject_batch_collisions(&inputs, &outputs)?;
+        };
+        register_paths(&mut paths, input, &destination)?;
+        outputs.push(destination);
     }
     let mut jobs = Vec::with_capacity(inputs.len());
     for (input, output) in inputs.into_iter().zip(outputs) {
@@ -180,30 +182,16 @@ fn plan_jobs(
     Ok(jobs)
 }
 
-fn reject_batch_collisions(inputs: &[PathBuf], outputs: &[PathBuf]) -> Result<()> {
-    for (index, input) in inputs.iter().enumerate() {
-        if inputs[..index].contains(input) {
-            return Err(AppError::InvalidArgument(format!(
-                "input file listed more than once: {}",
-                input.display()
-            )));
-        }
-    }
-    for (index, output) in outputs.iter().enumerate() {
-        if outputs[..index].contains(output) {
-            return Err(AppError::InvalidArgument(format!(
-                "more than one input would be written to {}",
-                output.display()
-            )));
-        }
-        if inputs.contains(output) {
-            return Err(AppError::InvalidArgument(format!(
-                "output {} is also an input file",
-                output.display()
-            )));
-        }
-    }
-    Ok(())
+fn register_symmetric_paths(
+    paths: &mut OperationPaths,
+    input: &Path,
+    output: &Path,
+    password: Option<&Path>,
+    key: Option<&Path>,
+) -> Result<()> {
+    paths.files(input, output)?;
+    paths.credential(password, "password file")?;
+    paths.credential(key, "key file")
 }
 
 /// Run `operation` for each job, printing a summary line after every file.
@@ -306,22 +294,50 @@ fn run_encrypt(args: EncryptArgs, config: &CryptoConfig, options: OutputOptions)
             "--new-identity supports a single input file; create the identity with `fcrypt identity create` and use --recipient for several files".to_string(),
         ));
     }
+    let new_keys = if let Some(name) = &args.new_identity {
+        let dir = match &args.keys_dir {
+            Some(dir) => dir.clone(),
+            None => pathing::asym_default_keys_dir_for_plain_input(&inputs[0])?,
+        };
+        Some(asym::keys::GeneratedKeyPair::named(&dir, name)?)
+    } else {
+        None
+    };
     let jobs = plan_jobs(
         inputs,
         args.output.clone(),
         pathing::encryption_output_path,
         args.force,
         options,
+        |paths, input, output| {
+            if args.uses_pqc() {
+                asym::encrypt::plan_paths(
+                    paths,
+                    input,
+                    output,
+                    args.recipient.as_deref(),
+                    args.sign,
+                    args.sign_key.as_deref(),
+                    new_keys.as_ref(),
+                )?;
+                Ok(())
+            } else {
+                register_symmetric_paths(
+                    paths,
+                    input,
+                    output,
+                    args.password_file.as_deref(),
+                    args.key_file.as_deref(),
+                )
+            }
+        },
     )?;
 
     if args.uses_pqc() {
         return run_pqc_encrypt(args, jobs, config, options);
     }
-    let (password, mode, warnings) = encryption_secret(
-        args.password_file.as_deref(),
-        args.key_file.as_deref(),
-        &jobs,
-    )?;
+    let (password, mode, warnings) =
+        encryption_secret(args.password_file.as_deref(), args.key_file.as_deref())?;
     let completed = run_jobs(&jobs, "Encrypted", "Encrypting", options, |job, pb| {
         let bytes = fs::metadata(&job.input)?.len();
         let started = Instant::now();
@@ -467,13 +483,31 @@ fn run_decrypt(args: DecryptArgs, config: &CryptoConfig, options: OutputOptions)
         pathing::decryption_output_path,
         args.force,
         options,
+        |paths, input, output| {
+            if args.uses_pqc() {
+                asym::decrypt::plan_paths(
+                    paths,
+                    input,
+                    output,
+                    args.identity.as_deref(),
+                    args.verify.as_deref(),
+                    args.keys_dir.as_deref(),
+                )?;
+                Ok(())
+            } else {
+                register_symmetric_paths(
+                    paths,
+                    input,
+                    output,
+                    args.password_file.as_deref(),
+                    args.key_file.as_deref(),
+                )
+            }
+        },
     )?;
     if !args.uses_pqc() {
-        let (password, mode, warnings) = decryption_secret(
-            args.password_file.as_deref(),
-            args.key_file.as_deref(),
-            &jobs,
-        )?;
+        let (password, mode, warnings) =
+            decryption_secret(args.password_file.as_deref(), args.key_file.as_deref())?;
         let completed = run_jobs(&jobs, "Decrypted", "Decrypting", options, |job, pb| {
             let started = Instant::now();
             file_ops::decrypt_file(
@@ -557,6 +591,7 @@ fn run_sign(args: SignArgs, options: OutputOptions) -> Result<()> {
         .clone()
         .map(Ok)
         .unwrap_or_else(|| asym::envelope::detached_signature_path(&args.input))?;
+    asym::sign::plan_paths(&args.input, &output, Some(&args.key))?;
     let allow_overwrite = resolve_overwrite(&output, args.force, options)?;
     let outcome = asym::sign::sign_file(&AssymSignArgs {
         input: args.input.clone(),
@@ -726,6 +761,15 @@ fn run_legacy_asym(
                 .clone()
                 .map(Ok)
                 .unwrap_or_else(|| pathing::asym_encryption_output_path(&args.input))?;
+            asym::encrypt::plan_paths(
+                &mut OperationPaths::default(),
+                &args.input,
+                &output,
+                args.recipient_public.as_deref(),
+                args.sign,
+                args.sign_key.as_deref(),
+                None,
+            )?;
             let output_overwrite = resolve_overwrite(&output, args.force, options)?;
             let signature_overwrite = if args.sign || args.sign_key.is_some() {
                 let signature = asym::envelope::detached_signature_path(&output)?;
@@ -771,6 +815,14 @@ fn run_legacy_asym(
                 .clone()
                 .map(Ok)
                 .unwrap_or_else(|| pathing::asym_decryption_output_path(&args.input))?;
+            asym::decrypt::plan_paths(
+                &mut OperationPaths::default(),
+                &args.input,
+                &output,
+                args.identity.as_deref(),
+                args.verify.as_deref(),
+                args.keys_dir.as_deref(),
+            )?;
             let output_overwrite = resolve_overwrite(&output, args.force, options)?;
             args.output = Some(output);
             args.force |= output_overwrite;
@@ -795,6 +847,7 @@ fn run_legacy_asym(
                 .clone()
                 .map(Ok)
                 .unwrap_or_else(|| asym::envelope::detached_signature_path(&args.input))?;
+            asym::sign::plan_paths(&args.input, &output, args.sign_key.as_deref())?;
             let output_overwrite = resolve_overwrite(&output, args.force, options)?;
             args.output = Some(output);
             args.force |= output_overwrite;
@@ -855,23 +908,20 @@ const RECOMMENDED_MIN_PASSWORD_CHARS: usize = 12;
 fn encryption_secret(
     password_path: Option<&Path>,
     key_path: Option<&Path>,
-    jobs: &[FileJob],
 ) -> Result<SymmetricSecret> {
-    symmetric_secret(password_path, key_path, jobs, Direction::Encrypt)
+    symmetric_secret(password_path, key_path, Direction::Encrypt)
 }
 
 fn decryption_secret(
     password_path: Option<&Path>,
     key_path: Option<&Path>,
-    jobs: &[FileJob],
 ) -> Result<SymmetricSecret> {
-    symmetric_secret(password_path, key_path, jobs, Direction::Decrypt)
+    symmetric_secret(password_path, key_path, Direction::Decrypt)
 }
 
 fn symmetric_secret(
     password_path: Option<&Path>,
     key_path: Option<&Path>,
-    jobs: &[FileJob],
     direction: Direction,
 ) -> Result<SymmetricSecret> {
     let mut warnings = Vec::new();
@@ -897,10 +947,6 @@ fn symmetric_secret(
         return Ok((password, "password", warnings));
     };
 
-    // Validate and hash the key file before asking for the optional password.
-    for job in jobs {
-        key_file::reject_key_file_reuse(key_path, &job.input, &job.output)?;
-    }
     let mut key = key_file::read_key_file(key_path)?;
     warnings.extend(key.warning.take());
     let password = match password_path {
@@ -927,14 +973,9 @@ fn resolve_named_key_overwrite(
     force: bool,
     options: OutputOptions,
 ) -> Result<bool> {
-    let key_paths = [
-        keys_dir.join(format!("{name}_recipient_default.pub")),
-        keys_dir.join(format!("{name}_recipient_default.sec")),
-        keys_dir.join(format!("{name}_signer_mldsa87.pub")),
-        keys_dir.join(format!("{name}_signer_mldsa87.sec")),
-    ];
+    let key_paths = asym::keys::GeneratedKeyPair::named(keys_dir, name)?;
     let mut allow_overwrite = false;
-    for path in &key_paths {
+    for path in key_paths.paths() {
         allow_overwrite |= resolve_overwrite(path, force, options)?;
     }
     Ok(force || allow_overwrite)

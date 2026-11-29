@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::asym::cli::AssymSignArgs;
 use crate::asym::{envelope, keys, pqc};
 use crate::error::{AppError, Result};
+use crate::sym::operation_paths::OperationPaths;
 use crate::sym::{input, pathing};
 
 const OPAQUE_SIGNATURE_DOMAIN: &str = "fcrypt opaque detached signature v1";
@@ -33,6 +34,13 @@ struct OpaqueSignatureTranscript<'a> {
     ciphertext_hash: &'a [u8],
 }
 
+pub fn plan_paths(input: &Path, output: &Path, key: Option<&Path>) -> Result<OperationPaths> {
+    let mut paths = OperationPaths::default();
+    paths.files(input, output)?;
+    paths.credential(key, "signing key")?;
+    Ok(paths)
+}
+
 pub fn sign_file(args: &AssymSignArgs) -> Result<SignOutcome> {
     pqc::ensure_enabled()?;
     if args.embed {
@@ -42,6 +50,12 @@ pub fn sign_file(args: &AssymSignArgs) -> Result<SignOutcome> {
         ));
     }
 
+    let output = args
+        .output
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| envelope::detached_signature_path(&args.input))?;
+    let mut paths = plan_paths(&args.input, &output, args.sign_key.as_deref())?;
     let (mut input, input_len) = input::open_regular_file(&args.input)?;
     let keys_dir = args
         .keys_dir
@@ -55,6 +69,8 @@ pub fn sign_file(args: &AssymSignArgs) -> Result<SignOutcome> {
         keys::read_signing_secret_key(sign_key)?
     } else {
         let (generated, files) = keys::prepare_signing_key_files(&keys_dir)?;
+        paths.output(&generated.public_path)?;
+        paths.output(&generated.secret_path)?;
         staged_files.extend(files);
         generated_signer_public = Some(generated.public_path);
         generated_signer_secret = Some(generated.secret_path);
@@ -62,11 +78,6 @@ pub fn sign_file(args: &AssymSignArgs) -> Result<SignOutcome> {
     };
 
     let detached = create_detached_signature_from_reader(&mut input, input_len, &signer)?;
-    let output = args
-        .output
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(|| envelope::detached_signature_path(&args.input))?;
     staged_files.push(stage_detached_signature(&detached, &output)?);
     envelope::persist_staged_files(staged_files, args.force)?;
     Ok(SignOutcome {

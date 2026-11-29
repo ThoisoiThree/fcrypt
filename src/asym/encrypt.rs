@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::asym::cli::AssymEncryptArgs;
 use crate::asym::{envelope, keys, pqc, sign};
@@ -8,6 +8,7 @@ use crate::error::{AppError, Result};
 use crate::format::opaque;
 use crate::sym::cleanup::TrackedTempFile;
 use crate::sym::crypto::CryptoConfig;
+use crate::sym::operation_paths::{resolved_name, OperationPaths};
 use crate::sym::{input, pathing};
 
 pub struct EncryptOutcome {
@@ -18,6 +19,38 @@ pub struct EncryptOutcome {
     pub generated_signer_public: Option<PathBuf>,
     pub generated_signer_secret: Option<PathBuf>,
     pub detached_signature: Option<PathBuf>,
+}
+
+/// Register all known paths, including the detached signature and named keyset.
+/// Returns true when an explicit path designates the signer being created.
+pub fn plan_paths(
+    paths: &mut OperationPaths,
+    input: &Path,
+    output: &Path,
+    recipient: Option<&Path>,
+    sign: bool,
+    sign_key: Option<&Path>,
+    new_keys: Option<&keys::GeneratedKeyPair>,
+) -> Result<bool> {
+    paths.files(input, output)?;
+    if sign || sign_key.is_some() {
+        paths.output(&envelope::detached_signature_path(output)?)?;
+    }
+    let mut staged_signer_requested = false;
+    if let Some(keys) = new_keys {
+        for path in keys.paths() {
+            paths.output(path)?;
+        }
+        if let Some(path) = sign_key {
+            staged_signer_requested = !path.try_exists()?
+                && resolved_name(path)? == resolved_name(&keys.signing_secret_path)?;
+        }
+    }
+    paths.credential(recipient, "recipient key")?;
+    if !staged_signer_requested {
+        paths.credential(sign_key, "signing key")?;
+    }
+    Ok(staged_signer_requested)
 }
 
 pub fn encrypt_file<F>(
@@ -66,15 +99,28 @@ where
         .clone()
         .map(Ok)
         .unwrap_or_else(|| pathing::asym_encryption_output_path(&args.input))?;
-    if output.exists() && !args.force {
-        return Err(AppError::OutputExists(output));
-    }
-
     let keys_dir = args
         .keys_dir
         .clone()
         .map(Ok)
         .unwrap_or_else(|| pathing::asym_default_keys_dir_for_plain_input(&args.input))?;
+
+    let named_keys = new_identity
+        .map(|(name, _)| keys::GeneratedKeyPair::named(&keys_dir, name))
+        .transpose()?;
+    let mut paths = OperationPaths::default();
+    let staged_signer_requested = plan_paths(
+        &mut paths,
+        &args.input,
+        &output,
+        args.recipient_public.as_deref(),
+        args.sign,
+        args.sign_key.as_deref(),
+        named_keys.as_ref(),
+    )?;
+    if output.exists() && !args.force {
+        return Err(AppError::OutputExists(output));
+    }
 
     // Open the input before generating keys. Keys remain staged until every
     // output, including the detached signature, is ready to commit.
@@ -90,21 +136,19 @@ where
     let mut identity_signer = None;
     let recipient = if let Some((name, overwrite_keys)) = new_identity {
         let prepared = keys::prepare_named_key_pair_files(&keys_dir, name, None, overwrite_keys)?;
-        let use_identity_signer =
-            args.sign || args.sign_key.as_ref() == Some(&prepared.paths.signing_secret_path);
         generated_recipient_public = Some(prepared.paths.recipient_public_path);
         generated_recipient_secret = Some(prepared.paths.recipient_secret_path);
         generated_signer_public = Some(prepared.paths.signing_public_path);
         generated_signer_secret = Some(prepared.paths.signing_secret_path);
-        if use_identity_signer {
-            identity_signer = Some(prepared.signer);
-        }
+        identity_signer = Some(prepared.signer);
         staged_files.extend(prepared.staged_files);
         prepared.recipient
     } else if let Some(path) = &args.recipient_public {
         keys::read_recipient_public_key(path)?
     } else {
         let (generated, files) = keys::prepare_recipient_key_files(&keys_dir)?;
+        paths.output(&generated.public_path)?;
+        paths.output(&generated.secret_path)?;
         staged_files.extend(files);
         generated_recipient_public = Some(generated.public_path);
         generated_recipient_secret = Some(generated.secret_path);
@@ -117,18 +161,21 @@ where
         return Err(AppError::InputTooLarge);
     }
 
-    let signer = if let Some(signer) = identity_signer {
-        Some(signer)
-    } else if let Some(path) = &args.sign_key {
-        Some(keys::read_signing_secret_key(path)?)
-    } else if args.sign {
-        let (generated, files) = keys::prepare_signing_key_files(&keys_dir)?;
-        staged_files.extend(files);
-        generated_signer_public = Some(generated.public_path);
-        generated_signer_secret = Some(generated.secret_path);
-        Some(generated.secret)
-    } else {
-        None
+    let signer = match args.sign_key.as_deref() {
+        Some(path) if !staged_signer_requested => Some(keys::read_signing_secret_key(path)?),
+        _ if !args.sign && !staged_signer_requested => None,
+        _ => match identity_signer {
+            Some(signer) => Some(signer),
+            None => {
+                let (generated, files) = keys::prepare_signing_key_files(&keys_dir)?;
+                paths.output(&generated.public_path)?;
+                paths.output(&generated.secret_path)?;
+                staged_files.extend(files);
+                generated_signer_public = Some(generated.public_path);
+                generated_signer_secret = Some(generated.secret_path);
+                Some(generated.secret)
+            }
+        },
     };
     let detached_signature = if signer.is_some() {
         Some(envelope::detached_signature_path(&output)?)

@@ -5,6 +5,7 @@ use crate::error::{AppError, Result};
 use crate::sym::cleanup::TrackedTempFile;
 use crate::sym::crypto::{self, CryptoConfig};
 use crate::sym::input;
+use crate::sym::operation_paths::OperationPaths;
 
 pub fn encrypt_file<F>(
     input_path: &Path,
@@ -17,6 +18,7 @@ pub fn encrypt_file<F>(
 where
     F: FnMut(u64),
 {
+    OperationPaths::default().files(input_path, output_path)?;
     if output_path.exists() && !allow_overwrite {
         return Err(AppError::OutputExists(output_path.to_path_buf()));
     }
@@ -61,6 +63,7 @@ pub fn decrypt_file<F>(
 where
     F: FnMut(u64),
 {
+    OperationPaths::default().files(input_path, output_path)?;
     if output_path.exists() && !allow_overwrite {
         return Err(AppError::OutputExists(output_path.to_path_buf()));
     }

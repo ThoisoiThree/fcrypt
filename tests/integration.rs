@@ -789,6 +789,89 @@ fn empty_missing_or_reused_key_file_is_rejected_before_writing() {
 }
 
 #[test]
+fn batch_checks_password_file_before_any_overwrite_prompt() {
+    let dir = tempdir().unwrap();
+    for name in ["first", "first.bin", "second", "second.bin"] {
+        fs::write(dir.path().join(name), name.as_bytes()).unwrap();
+    }
+    for force in [false, true] {
+        let mut cmd = fcrypt_cmd();
+        cmd.current_dir(dir.path()).args([
+            "--json",
+            "encrypt",
+            "first",
+            "second",
+            "--password-file",
+            "second.bin",
+        ]);
+        if force {
+            cmd.arg("--force");
+        }
+        let failure = cmd.assert().failure();
+        let report: serde_json::Value =
+            serde_json::from_slice(&failure.get_output().stdout).unwrap();
+        assert_eq!(report["error"]["kind"], "invalid_argument");
+        assert!(report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("password file"));
+        assert_eq!(
+            fs::read(dir.path().join("first.bin")).unwrap(),
+            b"first.bin"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("second.bin")).unwrap(),
+            b"second.bin"
+        );
+    }
+    fcrypt_cmd()
+        .current_dir(dir.path())
+        .args([
+            "decrypt",
+            "first.bin",
+            "-o",
+            "second.bin",
+            "--password-file",
+            "second.bin",
+            "-q",
+            "-f",
+        ])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("password file must not be the output file"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_aliases_of_credentials_are_rejected() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input"), b"data").unwrap();
+    let password = dir.path().join("password");
+    fs::write(&password, b"keep").unwrap();
+    std::os::unix::fs::symlink(&password, dir.path().join("symlink")).unwrap();
+    fs::hard_link(&password, dir.path().join("hardlink")).unwrap();
+    for alias in ["symlink", "hardlink"] {
+        fcrypt_cmd()
+            .current_dir(dir.path())
+            .args([
+                "encrypt",
+                "input",
+                "--password-file",
+                alias,
+                "-o",
+                "password",
+                "-f",
+            ])
+            .assert()
+            .failure()
+            .stderr(contains("password file must not be the output file"));
+        assert_eq!(fs::read(&password).unwrap(), b"keep");
+    }
+}
+
+#[test]
 fn key_file_mixed_with_password_requires_both_to_decrypt() {
     let dir = tempdir().expect("tempdir must be created");
     let input = dir.path().join("input.txt");
@@ -1334,6 +1417,197 @@ fn new_identity_encryption_publishes_usable_keys_and_signature() {
         );
         assert_eq!(fs::read_dir(work.join("keys")).unwrap().count(), 4);
     }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn new_identity_honors_explicit_signer_and_rolls_back_if_it_is_missing() {
+    let dir = tempdir().unwrap();
+    let work = dir.path();
+    let signer = keys::generate_named_key_pair_files(work, "external", None, false).unwrap();
+    fs::write(work.join("input"), b"signed data").unwrap();
+    let encrypt = |sign_key: &Path| {
+        fcrypt_cmd()
+            .current_dir(work)
+            .args([
+                "encrypt",
+                "input",
+                "--new-identity",
+                "alice",
+                "--keys-dir",
+                "keys",
+                "--sign",
+                "--sign-key",
+            ])
+            .arg(sign_key)
+            .arg("--quiet")
+            .assert()
+    };
+    encrypt(&work.join("missing.sec")).failure();
+    assert!(!work.join("input.bin").exists());
+    assert!(!work.join("input.bin.sig").exists());
+    assert_eq!(
+        fs::read_dir(work.join("keys"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0
+    );
+
+    encrypt(&signer.signing_secret_path).success().stdout("");
+    fcrypt_cmd()
+        .current_dir(work)
+        .args(["verify", "input.bin", "--key"])
+        .arg(&signer.signing_public_path)
+        .assert()
+        .success();
+    fcrypt_cmd()
+        .current_dir(work)
+        .args([
+            "verify",
+            "input.bin",
+            "--key",
+            "keys/alice_signer_mldsa87.pub",
+        ])
+        .assert()
+        .failure();
+    fcrypt_cmd()
+        .current_dir(work)
+        .args([
+            "decrypt",
+            "input.bin",
+            "-o",
+            "restored",
+            "--identity",
+            "keys/alice_recipient_default.sec",
+            "--verify",
+        ])
+        .arg(&signer.signing_public_path)
+        .assert()
+        .success();
+    assert_eq!(fs::read(work.join("restored")).unwrap(), b"signed data");
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn explicit_new_signer_path_is_usable_once_and_protected_on_retry() {
+    let dir = tempdir().unwrap();
+    let work = dir.path();
+    fs::write(work.join("input"), b"sign once").unwrap();
+    let signing_key = "keys/alice_signer_mldsa87.sec";
+    let encrypt = || {
+        fcrypt_cmd()
+            .current_dir(work)
+            .args([
+                "encrypt",
+                "input",
+                "--new-identity",
+                "alice",
+                "--keys-dir",
+                "keys",
+                "--sign-key",
+                signing_key,
+                "--force",
+            ])
+            .assert()
+    };
+    encrypt().success();
+    let secret = fs::read(work.join(signing_key)).unwrap();
+    let ciphertext = fs::read(work.join("input.bin")).unwrap();
+    encrypt()
+        .failure()
+        .stderr(contains("signing key must not be the output file"));
+    assert_eq!(fs::read(work.join(signing_key)).unwrap(), secret);
+    assert_eq!(fs::read(work.join("input.bin")).unwrap(), ciphertext);
+    fcrypt_cmd()
+        .current_dir(work)
+        .args([
+            "verify",
+            "input.bin",
+            "--key",
+            "keys/alice_signer_mldsa87.pub",
+        ])
+        .assert()
+        .success();
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn pqc_outputs_preserve_explicit_and_discovered_credentials() {
+    let dir = tempdir().unwrap();
+    let work = dir.path();
+    let generated = keys::generate_named_key_pair_files(work, "alice", None, false).unwrap();
+    let originals = generated.paths().map(|path| fs::read(path).unwrap());
+    fs::write(work.join("input"), b"data").unwrap();
+    let identity = "alice_recipient_default.sec";
+    let signer = "alice_signer_mldsa87.sec";
+    let public = "alice_recipient_default.pub";
+    let verify = "alice_signer_mldsa87.pub";
+    for args in [
+        vec!["decrypt", "input", "--identity", identity, "-o", identity],
+        vec![
+            "asym",
+            "decrypt",
+            "input",
+            "--keys-dir",
+            ".",
+            "-o",
+            identity,
+        ],
+        vec![
+            "decrypt",
+            "input",
+            "--identity",
+            identity,
+            "--verify",
+            verify,
+            "-o",
+            verify,
+        ],
+        vec!["asym", "encrypt", "input", "-r", public, "-o", public],
+        vec!["sign", "input", "--key", signer, "-o", signer],
+        vec!["asym", "sign", "input", "-S", signer, "-o", signer],
+        vec![
+            "encrypt",
+            signer,
+            "--new-identity",
+            "alice",
+            "--keys-dir",
+            ".",
+        ],
+    ] {
+        let result = fcrypt_cmd()
+            .current_dir(work)
+            .args(&args)
+            .args(["--force", "--json"])
+            .assert()
+            .failure();
+        let report: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(report["error"]["kind"], "invalid_argument", "{args:?}");
+    }
+    for (path, original) in generated.paths().iter().zip(originals) {
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+    assert_eq!(fs::read_dir(work).unwrap().count(), 5);
+    // A signature destination can also collide with a key read by this operation.
+    fs::copy(work.join(signer), work.join("input.bin.sig")).unwrap();
+    let original = fs::read(work.join("input.bin.sig")).unwrap();
+    fcrypt_cmd()
+        .current_dir(work)
+        .args([
+            "encrypt",
+            "input",
+            "--recipient",
+            public,
+            "--sign-key",
+            "input.bin.sig",
+            "--force",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("signing key must not be the output file"));
+    assert_eq!(fs::read(work.join("input.bin.sig")).unwrap(), original);
+    assert!(!work.join("input.bin").exists());
 }
 
 #[cfg(feature = "pqc")]
@@ -1908,7 +2182,7 @@ fn signed_asymmetric_encryption_keeps_existing_ciphertext_when_signature_publish
 
 #[cfg(feature = "pqc")]
 #[test]
-fn asymmetric_sign_creates_detached_signature() {
+fn standalone_signing_requires_explicit_verification_when_sidecar_is_missing() {
     let dir = tempdir().expect("tempdir must be created");
     let input = dir.path().join("detached.bin");
     fs::write(&input, deterministic_bytes(80)).expect("input file must be written");
@@ -1924,6 +2198,7 @@ fn asymmetric_sign_creates_detached_signature() {
     };
     let encrypt_outcome = asym::encrypt::encrypt_file(&encrypt_args, &test_config(40), |_| {})
         .expect("asymmetric encryption must succeed");
+    let ciphertext = fs::read(&encrypt_outcome.output).unwrap();
     let sign_args = AssymSignArgs {
         input: encrypt_outcome.output.clone(),
         output: None,
@@ -1936,6 +2211,28 @@ fn asymmetric_sign_creates_detached_signature() {
     assert!(!sign_outcome.embedded);
     assert_eq!(sign_outcome.output, dir.path().join("detached.bin.bin.sig"));
     assert!(sign_outcome.output.exists());
+    assert_eq!(fs::read(&encrypt_outcome.output).unwrap(), ciphertext);
+    let restored = dir.path().join("restored");
+    let mut decrypt = AssymDecryptArgs {
+        input: encrypt_outcome.output,
+        output: Some(restored.clone()),
+        identity: encrypt_outcome.generated_recipient_secret,
+        keys_dir: None,
+        verify: sign_outcome.generated_signer_public,
+        require_signature: false,
+        force: false,
+    };
+    asym::decrypt::decrypt_file(&decrypt, |_| {}).unwrap();
+    fs::remove_file(&restored).unwrap();
+    fs::remove_file(sign_outcome.output).unwrap();
+    assert!(matches!(
+        asym::decrypt::decrypt_file(&decrypt, |_| {}),
+        Err(AppError::SignatureRequired)
+    ));
+    assert!(!restored.exists());
+    decrypt.verify = None;
+    asym::decrypt::decrypt_file(&decrypt, |_| {}).unwrap();
+    assert_eq!(fs::read(restored).unwrap(), deterministic_bytes(80));
 }
 
 #[cfg(feature = "pqc")]

@@ -193,6 +193,27 @@ pub struct GeneratedKeyPair {
     pub signing_secret_path: PathBuf,
 }
 
+impl GeneratedKeyPair {
+    pub fn named(keys_dir: &Path, name: &str) -> Result<Self> {
+        validate_key_file_name(name)?;
+        Ok(Self {
+            recipient_public_path: keys_dir.join(format!("{name}_recipient_default.pub")),
+            recipient_secret_path: keys_dir.join(format!("{name}_recipient_default.sec")),
+            signing_public_path: keys_dir.join(format!("{name}_signer_mldsa87.pub")),
+            signing_secret_path: keys_dir.join(format!("{name}_signer_mldsa87.sec")),
+        })
+    }
+
+    pub fn paths(&self) -> [&Path; 4] {
+        [
+            &self.recipient_public_path,
+            &self.recipient_secret_path,
+            &self.signing_public_path,
+            &self.signing_secret_path,
+        ]
+    }
+}
+
 pub(crate) struct PreparedKeyPair {
     pub paths: GeneratedKeyPair,
     pub recipient: RecipientPublicKeyBundle,
@@ -413,21 +434,9 @@ pub(crate) fn prepare_named_key_pair_files(
     force: bool,
 ) -> Result<PreparedKeyPair> {
     pqc::ensure_enabled()?;
-    validate_key_file_name(name)?;
+    let paths = GeneratedKeyPair::named(keys_dir, name)?;
     prepare_keys_dir(keys_dir)?;
-    let recipient_public_path = keys_dir.join(format!("{name}_recipient_default.pub"));
-    let recipient_secret_path = keys_dir.join(format!("{name}_recipient_default.sec"));
-    let signing_public_path = keys_dir.join(format!("{name}_signer_mldsa87.pub"));
-    let signing_secret_path = keys_dir.join(format!("{name}_signer_mldsa87.sec"));
-    preflight_output_paths(
-        &[
-            &recipient_public_path,
-            &recipient_secret_path,
-            &signing_public_path,
-            &signing_secret_path,
-        ],
-        force,
-    )?;
+    preflight_output_paths(&paths.paths(), force)?;
     let lifetime = key_lifetime(lifetime_days)?;
 
     let recipient_keypair = pqc::generate_recipient_keypair()?;
@@ -491,10 +500,10 @@ pub(crate) fn prepare_named_key_pair_files(
     };
 
     let staged_files = vec![
-        stage_json_file(&recipient_public_path, &recipient_public, false)?,
-        stage_json_file(&recipient_secret_path, &recipient_secret, true)?,
-        stage_json_file(&signing_public_path, &signing_public, false)?,
-        stage_json_file(&signing_secret_path, &signing_secret, true)?,
+        stage_json_file(&paths.recipient_public_path, &recipient_public, false)?,
+        stage_json_file(&paths.recipient_secret_path, &recipient_secret, true)?,
+        stage_json_file(&paths.signing_public_path, &signing_public, false)?,
+        stage_json_file(&paths.signing_secret_path, &signing_secret, true)?,
     ];
     let staged_files = staged_files
         .into_iter()
@@ -502,12 +511,7 @@ pub(crate) fn prepare_named_key_pair_files(
         .collect();
 
     Ok(PreparedKeyPair {
-        paths: GeneratedKeyPair {
-            recipient_public_path,
-            recipient_secret_path,
-            signing_public_path,
-            signing_secret_path,
-        },
+        paths,
         recipient: recipient_public,
         signer: signing_secret,
         staged_files,
@@ -587,8 +591,13 @@ pub fn read_recipient_secret_keys(keys_dir: &Path) -> Result<Vec<RecipientSecret
 pub fn read_recipient_secret_keys_with_diagnostics(
     keys_dir: &Path,
 ) -> Result<RecipientSecretKeyLoad> {
+    let identity_paths = recipient_secret_paths(keys_dir)?;
+    load_recipient_secrets(identity_paths)
+}
+
+pub(crate) fn recipient_secret_paths(keys_dir: &Path) -> Result<Vec<PathBuf>> {
     if !keys_dir.exists() {
-        return Err(AppError::NoMatchingIdentity);
+        return Ok(Vec::new());
     }
 
     let mut identity_paths = Vec::new();
@@ -605,9 +614,6 @@ pub fn read_recipient_secret_keys_with_diagnostics(
         identity_paths.push(path);
     }
 
-    if identity_paths.is_empty() {
-        return Err(AppError::NoMatchingIdentity);
-    }
     if identity_paths.len() > MAX_AUTO_DISCOVERED_RECIPIENT_IDENTITIES {
         return Err(AppError::TooManyRecipientIdentities {
             found: identity_paths.len(),
@@ -616,6 +622,12 @@ pub fn read_recipient_secret_keys_with_diagnostics(
     }
 
     identity_paths.sort();
+    Ok(identity_paths)
+}
+
+pub(crate) fn load_recipient_secrets(
+    identity_paths: Vec<PathBuf>,
+) -> Result<RecipientSecretKeyLoad> {
     let mut identities = Vec::new();
     let mut skipped_paths = Vec::new();
     for path in identity_paths {

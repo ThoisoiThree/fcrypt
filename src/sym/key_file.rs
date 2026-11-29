@@ -84,14 +84,9 @@ pub fn read_key_file(path: &Path) -> Result<KeyFile> {
 /// output would overwrite the only copy of the key; using the input would make
 /// the key and the protected data the same thing.
 pub fn reject_key_file_reuse(key_file: &Path, input: &Path, output: &Path) -> Result<()> {
-    for (other, role) in [(input, "input"), (output, "output")] {
-        if same_existing_file(key_file, other) {
-            return Err(AppError::InvalidArgument(format!(
-                "key file must not be the {role} file"
-            )));
-        }
-    }
-    Ok(())
+    let mut paths = crate::sym::operation_paths::OperationPaths::default();
+    paths.files(input, output)?;
+    paths.credential(Some(key_file), "key file")
 }
 
 fn finalize(hasher: Sha3_256) -> Digest32 {
@@ -107,13 +102,6 @@ fn lower_hex(bytes: &[u8]) -> Zeroizing<String> {
         encoded.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
     }
     encoded
-}
-
-fn same_existing_file(left: &Path, right: &Path) -> bool {
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
 }
 
 #[cfg(unix)]
