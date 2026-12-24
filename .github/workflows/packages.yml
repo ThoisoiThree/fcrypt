@@ -10,6 +10,10 @@ on:
         description: "Git ref to package"
         required: false
         default: "main"
+      release_tag:
+        description: "Optional existing GitHub release tag to attach package assets to"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -96,17 +100,23 @@ jobs:
         env:
           PACKAGING_GPG_PASSPHRASE: ${{ secrets.PACKAGING_GPG_PASSPHRASE }}
         run: |
+          set -euo pipefail
+          PASSPHRASE_FILE="$(mktemp)"
+          RPM_DB_DIR="$(mktemp -d)"
+          trap 'rm -rf "$PASSPHRASE_FILE" "$RPM_DB_DIR" ~/.rpmmacros' EXIT
+          chmod 600 "$PASSPHRASE_FILE"
+          printf '%s' "$PACKAGING_GPG_PASSPHRASE" > "$PASSPHRASE_FILE"
           cat > ~/.rpmmacros <<EOF
           %_signature gpg
           %_gpg_name $GPG_KEY_ID
+          %_openpgp_sign_id $GPG_KEY_ID
           %_gpg_path $HOME/.gnupg
           %__gpg /usr/bin/gpg
-          %__gpg_check_password_cmd /bin/true
-          %__gpg_sign_cmd %{__gpg} --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase "$PACKAGING_GPG_PASSPHRASE" -u "%{_gpg_name}" -sbo %{__signature_filename} %{__plaintext_filename}
+          %_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $PASSPHRASE_FILE
           EOF
           rpmsign --addsign dist/packages/*.rpm
-          rpm --import dist/packages/fcrypt-packaging.asc
-          rpm --checksig --verbose dist/packages/*.rpm
+          rpm --define "_keyring rpmdb" --dbpath "$RPM_DB_DIR" --import dist/packages/fcrypt-packaging.asc
+          rpm --define "_keyring rpmdb" --dbpath "$RPM_DB_DIR" --checksig --verbose dist/packages/*.rpm
           (cd dist/packages && sha256sum *.deb *.rpm > SHA256SUMS)
 
       - name: Install Cosign
@@ -129,9 +139,10 @@ jobs:
         run: bash packaging/scripts/create-package-repos.sh dist/packages public "$PAGES_BASE_URL"
 
       - name: Upload package release assets
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           files: |
             dist/packages/*
