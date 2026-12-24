@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-25
+
+### Changed
+
+- Reorganized and streamlined `README.md` for conciseness and readability.
+
 ### Fixed
 
 - Honor an explicit `--sign-key` when encrypting with `--new-identity --sign`.
@@ -14,6 +20,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   overwrite prompts, including for batch operations and legacy asymmetric commands.
 - Clarify how signing during encryption and signing an existing container affect
   signature requirements on decryption.
+
+### Security
+
+- Updated `serde_json` to `1.0.157` (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659) and `rustix` to `1.1.7` (RUSTSEC-2026-0486).
+- Continued shipping the vendored liboqs C implementation pinned to commit
+  `282809f06dccf6893980035cb11f319684d10d52` (unchanged from 0.3.7).
 
 ## [0.3.7] - 2026-10-16
 
@@ -242,7 +255,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Safe temp-file output workflow (finalize only after successful operation).
 - Integration tests for roundtrip, edge cases, corruption/truncation, and naming logic.
 
-[Unreleased]: https://github.com/ThoisoiThree/fcrypt/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/ThoisoiThree/fcrypt/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/ThoisoiThree/fcrypt/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/ThoisoiThree/fcrypt/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/ThoisoiThree/fcrypt/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/ThoisoiThree/fcrypt/compare/v0.3.4...v0.3.5
